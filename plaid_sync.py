@@ -27,6 +27,8 @@ PLAID_BASE = f"https://{ENV}.plaid.com"
 TOKENS     = json.loads(os.environ["PLAID_ACCESS_TOKENS"])
 if os.environ.get("PLAID_WELLS_FARGO_ACCESS_TOKEN"):
     TOKENS["Wells Fargo"] = os.environ["PLAID_WELLS_FARGO_ACCESS_TOKEN"]
+if os.environ.get("PLAID_VENMO_ACCESS_TOKEN"):
+    TOKENS["Venmo"] = os.environ["PLAID_VENMO_ACCESS_TOKEN"]
 CARD_DISPLAY = {"Amex Gold": "Amex Gold", "Chase CSR": "Chase Sapphire Reserve"}
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
