@@ -32,7 +32,9 @@ jobs:
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
         run: python3 plaid_sync.py
 
+      # Runs even if the sync step failed, so the Sheet's O2 status cell shows which source broke.
       - name: Push usage into Google Sheet
+        if: always()
         env:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}

@@ -7,12 +7,18 @@ history pull) — runs the benefits engine against everything Supabase has for e
 and writes:
   - benefits_usage.json  (structured, for the Google Sheet updater)
   - summary.md           (human-readable weekly summary)
+  - sync_status.json     (per-source result, for the Sheet's sync status cell and the job summary)
 
 Env (from GitHub Secrets):
   PLAID_CLIENT_ID, PLAID_SECRET, PLAID_ENV (default production),
   PLAID_ACCESS_TOKENS = '{"Amex Gold":"access-...","Chase CSR":"access-..."}'
   (dict keys are just internal labels for the tokens; CARD_DISPLAY below maps
   them to the card names used in the Sheet/benefits_engine RULES.)
+  PLAID_WELLS_FARGO_ACCESS_TOKEN, PLAID_VENMO_ACCESS_TOKEN (optional fallbacks)
+  Wells Fargo and Venmo are read from PLAID_ACCESS_TOKENS under the keys "Wells Fargo" and
+  "Venmo" when present, otherwise from the separate secrets above. All four sources are
+  expected: a source with no token from either place is reported as a failure instead of
+  being silently skipped.
   SUPABASE_URL, SUPABASE_SECRET_KEY
 """
 import os, json, sys
@@ -24,12 +30,11 @@ CLIENT_ID  = os.environ["PLAID_CLIENT_ID"]
 SECRET     = os.environ["PLAID_SECRET"]
 ENV        = os.environ.get("PLAID_ENV", "production")
 PLAID_BASE = f"https://{ENV}.plaid.com"
-TOKENS     = json.loads(os.environ["PLAID_ACCESS_TOKENS"])
-if os.environ.get("PLAID_WELLS_FARGO_ACCESS_TOKEN"):
-    TOKENS["Wells Fargo"] = os.environ["PLAID_WELLS_FARGO_ACCESS_TOKEN"]
-if os.environ.get("PLAID_VENMO_ACCESS_TOKEN"):
-    TOKENS["Venmo"] = os.environ["PLAID_VENMO_ACCESS_TOKEN"]
 CARD_DISPLAY = {"Amex Gold": "Amex Gold", "Chase CSR": "Chase Sapphire Reserve"}
+REQUIRED_CARDS = ["Amex Gold", "Chase CSR"]
+OPTIONAL_SOURCES = [("Wells Fargo", "PLAID_WELLS_FARGO_ACCESS_TOKEN"),
+                    ("Venmo", "PLAID_VENMO_ACCESS_TOKEN")]
+STATUS_FILE = "sync_status.json"
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SUPABASE_KEY = os.environ["SUPABASE_SECRET_KEY"]
@@ -42,11 +47,32 @@ BATCH_SIZE = 500
 PAGE_SIZE = 1000
 
 
+class SourceError(Exception):
+    """A failure syncing one source. Other sources still run; the job fails at the end."""
+
+
+def _plaid_error_detail(r):
+    try:
+        body = r.json()
+        detail = f"{body.get('error_code') or ''}: {body.get('error_message') or ''}".strip(": ")
+    except ValueError:
+        detail = r.text[:300]
+    return f"HTTP {r.status_code} {detail}".strip()
+
+
 def plaid_call(path, payload):
-    r = requests.post(PLAID_BASE + path, json={"client_id": CLIENT_ID, "secret": SECRET, **payload}, timeout=45)
+    try:
+        r = requests.post(PLAID_BASE + path, json={"client_id": CLIENT_ID, "secret": SECRET, **payload}, timeout=45)
+    except requests.RequestException as e:
+        raise SourceError(f"Plaid request failed: {type(e).__name__}") from e
     if r.status_code >= 300:
-        print("Plaid error:", r.status_code, r.text[:600]); sys.exit(1)
+        raise SourceError("Plaid error: " + _plaid_error_detail(r))
     return r.json()
+
+
+def _check_supabase(r):
+    if r.status_code >= 300:
+        raise SourceError(f"Supabase error: HTTP {r.status_code} {r.text[:300]}")
 
 
 def supabase_get_all(table, params):
@@ -54,8 +80,7 @@ def supabase_get_all(table, params):
     while True:
         headers = {**SB_HEADERS, "Range": f"{offset}-{offset + PAGE_SIZE - 1}"}
         r = requests.get(f"{SUPABASE_URL}/rest/v1/{table}", headers=headers, params=params, timeout=30)
-        if r.status_code >= 300:
-            print("Supabase error:", r.status_code, r.text[:600]); sys.exit(1)
+        _check_supabase(r)
         batch = r.json()
         rows.extend(batch)
         if len(batch) < PAGE_SIZE:
@@ -72,8 +97,7 @@ def supabase_upsert(table, rows, conflict_col):
         chunk = rows[i:i + BATCH_SIZE]
         r = requests.post(f"{SUPABASE_URL}/rest/v1/{table}?on_conflict={conflict_col}",
                            headers=headers, json=chunk, timeout=30)
-        if r.status_code >= 300:
-            print("Supabase error:", r.status_code, r.text[:600]); sys.exit(1)
+        _check_supabase(r)
 
 
 def supabase_delete_ids(table, id_col, ids):
@@ -81,8 +105,7 @@ def supabase_delete_ids(table, id_col, ids):
         return
     r = requests.delete(f"{SUPABASE_URL}/rest/v1/{table}?{id_col}=in.({','.join(ids)})",
                          headers=SB_HEADERS, timeout=30)
-    if r.status_code >= 300:
-        print("Supabase error:", r.status_code, r.text[:600]); sys.exit(1)
+    _check_supabase(r)
 
 
 def get_cursor(card):
@@ -121,14 +144,100 @@ def load_all_transactions():
     return supabase_get_all("transactions", {"select": "date,amount,merchant_name,name,category,card"})
 
 
+def _token(value):
+    return value.strip() if isinstance(value, str) else ""
+
+
+def expected_sources(env=None):
+    """Return [(label, token or None, problem or None)] for all four sources, in sync order.
+
+    Wells Fargo and Venmo are read from PLAID_ACCESS_TOKENS (keys "Wells Fargo" and "Venmo"),
+    the same way as Amex Gold and Chase CSR. If a label isn't in that JSON, the separate
+    secret (PLAID_WELLS_FARGO_ACCESS_TOKEN / PLAID_VENMO_ACCESS_TOKEN) is used instead.
+    If both exist, the JSON entry wins and the source is synced once. All four are expected:
+    a source with no token from either place carries a problem so the run reports it.
+    """
+    env = os.environ if env is None else env
+    out = []
+    try:
+        tokens = json.loads(env.get("PLAID_ACCESS_TOKENS") or "")
+        if not isinstance(tokens, dict):
+            raise ValueError("not an object")
+    except ValueError:
+        tokens = None
+    json_ok = tokens is not None
+    tokens = tokens or {}
+    if not json_ok:
+        for label in REQUIRED_CARDS:
+            out.append((label, None, "PLAID_ACCESS_TOKENS is missing or not valid JSON"))
+    else:
+        for label in REQUIRED_CARDS:
+            tok = _token(tokens.get(label))
+            out.append((label, tok or None, None if tok else f"{label} missing from PLAID_ACCESS_TOKENS"))
+    bank_labels = {label for label, _ in OPTIONAL_SOURCES}
+    for label, tok in tokens.items():
+        tok = _token(tok)
+        if label not in REQUIRED_CARDS and label not in bank_labels and tok:
+            out.append((label, tok, None))
+    for label, var in OPTIONAL_SOURCES:
+        tok = _token(tokens.get(label)) or _token(env.get(var))
+        problem = None if tok else f'{label} has no token: add "{label}" to PLAID_ACCESS_TOKENS or set {var}'
+        out.append((label, tok or None, problem))
+    return out
+
+
+def annotate(level, title, message):
+    if os.environ.get("GITHUB_ACTIONS"):
+        print(f"::{level} title={title}::{message}")
+
+
+def write_status(results, run_ok, path=STATUS_FILE):
+    now = datetime.now(timezone.utc)
+    status = {"generated": now.isoformat(timespec="seconds"), "ok": run_ok, "sources": results}
+    with open(path, "w") as f:
+        json.dump(status, f, indent=2)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        lines = ["## Plaid sync status", "", "| Source | Result | Detail |", "|---|---|---|"]
+        for x in results:
+            lines.append(f"| {x['source']} | {'OK' if x['ok'] else 'FAILED'} | {x['detail']} |")
+        with open(summary, "a") as f:
+            f.write("\n".join(lines) + "\n")
+    return status
+
+
 def main():
     today = datetime.now(timezone.utc).date()
-    for label, token in TOKENS.items():
-        n_changed, n_removed = sync_card(label, token)
-        print(f"{CARD_DISPLAY.get(label, label)}: {n_changed} added/modified, {n_removed} removed")
+    results = []
+    for label, token, problem in expected_sources():
+        display = CARD_DISPLAY.get(label, label)
+        if problem:
+            results.append({"source": display, "ok": False, "detail": problem})
+            print(f"{display}: FAILED — {problem}")
+            annotate("error", f"{display} sync", problem)
+            continue
+        try:
+            n_changed, n_removed = sync_card(label, token)
+        except SourceError as e:
+            results.append({"source": display, "ok": False, "detail": str(e)})
+            print(f"{display}: FAILED — {e}")
+            annotate("error", f"{display} sync", str(e))
+            continue
+        except Exception as e:  # unexpected error: record it, keep syncing the other sources
+            detail = f"{type(e).__name__}: {e}"[:300]
+            results.append({"source": display, "ok": False, "detail": detail})
+            print(f"{display}: FAILED — {detail}")
+            annotate("error", f"{display} sync", type(e).__name__)
+            continue
+        detail = f"{n_changed} added/modified, {n_removed} removed"
+        results.append({"source": display, "ok": True, "detail": detail})
+        print(f"{display}: {detail}")
+
+    run_ok = all(x["ok"] for x in results)
+    write_status(results, run_ok)
 
     all_txns = load_all_transactions()
-    print(f"Supabase now holds {len(all_txns)} transactions total across both cards")
+    print(f"Supabase now holds {len(all_txns)} transactions total across {len(results)} sources")
     statuses = apply_transactions(all_txns, today)
     rows = to_rows(statuses)
     with open("benefits_usage.json", "w") as f:
@@ -153,6 +262,11 @@ def main():
     with open("summary.md", "w") as f:
         f.write("\n".join(lines))
     print(f"\nWrote benefits_usage.json and summary.md. Unclaimed this period: ${unclaimed:.0f}")
+
+    if not run_ok:
+        failed = ", ".join(x["source"] for x in results if not x["ok"])
+        print(f"Sync failed for: {failed}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

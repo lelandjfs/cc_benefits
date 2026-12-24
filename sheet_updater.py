@@ -9,7 +9,7 @@ Env:
 
 The service account must be shared as an Editor on the sheet.
 """
-import os, json
+import os, sys, json
 from datetime import datetime, timezone
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
@@ -26,11 +26,38 @@ TAB = "Usage Tracker"
 # the Sheet is current without checking GitHub Actions.
 URGENCY_DAYS = 14
 USAGE_TRACKER_GID = 974407183
+# O2 — per-source sync status written every run from sync_status.json (plaid_sync.py), e.g.
+# "Sources: Amex Gold OK · Chase Sapphire Reserve OK · Wells Fargo OK · Venmo OK" or
+# "⚠️ SYNC PROBLEM — Wells Fargo: Plaid error: HTTP 400 ITEM_LOGIN_REQUIRED: ...".
+STATUS_FILE = "sync_status.json"
+STATUS_CELL = f"'{TAB}'!O2"
 
 
 def load_usage():
     with open("benefits_usage.json") as f:
         return json.load(f)["benefits"]
+
+
+def status_text(status):
+    parts = []
+    for s in status.get("sources", []):
+        if s.get("ok"):
+            parts.append(f"{s['source']} OK")
+        else:
+            parts.append(f"{s['source']} FAILED ({s.get('detail', 'unknown error')})")
+    text = " · ".join(parts) if parts else "no sources reported"
+    if status.get("ok") and parts:
+        return f"Sources: {text}"
+    return f"⚠️ SYNC PROBLEM — {text}"
+
+
+def load_status():
+    """Status written by plaid_sync.py this run; None if the sync step died before writing it."""
+    try:
+        with open(STATUS_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
 
 
 def sheets_client():
@@ -52,10 +79,26 @@ WHITE = {"red": 1, "green": 1, "blue": 1}
 
 
 def main():
+    status = load_status()
+    svc = sheets_client()
+    if status is None:
+        # The sync step crashed before reporting; say so on the Sheet instead of leaving it stale.
+        svc.spreadsheets().values().update(
+            spreadsheetId=SHEET_ID, range=STATUS_CELL, valueInputOption="RAW",
+            body={"values": [["⚠️ SYNC PROBLEM — sync step failed before reporting; see the GitHub Actions run"]]},
+        ).execute()
+        print("sync_status.json missing; wrote failure note to", STATUS_CELL)
+        sys.exit(1)
+    svc.spreadsheets().values().update(
+        spreadsheetId=SHEET_ID, range=STATUS_CELL, valueInputOption="RAW",
+        body={"values": [[status_text(status)]]},
+    ).execute()
+    if not os.path.exists("benefits_usage.json"):
+        print("benefits_usage.json missing; wrote sync status only")
+        sys.exit(1)
     usage = load_usage()
     by_key = {(u["card"], u["label"]): u for u in usage}
 
-    svc = sheets_client()
     existing = svc.spreadsheets().values().get(
         spreadsheetId=SHEET_ID, range=f"'{TAB}'!A2:M200"
     ).execute().get("values", [])

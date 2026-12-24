@@ -6,3 +6,4 @@ __pycache__/
 # real transaction-level data — lives in Supabase, not git
 benefits_usage.json
 summary.md
+sync_status.json
