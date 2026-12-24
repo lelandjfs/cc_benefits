@@ -109,3 +109,9 @@ Then **Actions → Weekly benefits sync → Run workflow** and check the Sheet's
 - Global Entry/TSA PreCheck ($120/4yr) isn't auto-tracked (one-time, irregular period) — check it
   off manually in the Sheet when used.
 - Rotate the Plaid secret anytime in the dashboard; re-run `link_setup.py` to refresh tokens.
+- **Four sources.** Amex Gold and Chase Sapphire Reserve come from `PLAID_ACCESS_TOKENS`; Wells Fargo and
+  Venmo come from `PLAID_WELLS_FARGO_ACCESS_TOKEN` and `PLAID_VENMO_ACCESS_TOKEN`. All four are expected.
+- **Sync status flag.** Each weekly run syncs every source even if one fails, records each source's result
+  in `sync_status.json`, adds a status table to the Actions job summary, and writes the Sheet's
+  Usage Tracker `O2` cell (e.g. `Sources: ... OK` or `⚠️ SYNC PROBLEM — Venmo FAILED (...)`). A failed or
+  missing source (including a missing Wells Fargo/Venmo secret) makes the run fail (red).

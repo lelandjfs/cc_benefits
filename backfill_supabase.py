@@ -16,16 +16,12 @@ Env (from GitHub Secrets):
 """
 import os, json, sys
 import requests
+from plaid_sync import SourceError, expected_sources, annotate
 
 PLAID_CLIENT_ID = os.environ["PLAID_CLIENT_ID"]
 PLAID_SECRET    = os.environ["PLAID_SECRET"]
 PLAID_ENV       = os.environ.get("PLAID_ENV", "production")
 PLAID_BASE      = f"https://{PLAID_ENV}.plaid.com"
-TOKENS          = json.loads(os.environ["PLAID_ACCESS_TOKENS"])
-if os.environ.get("PLAID_WELLS_FARGO_ACCESS_TOKEN"):
-    TOKENS["Wells Fargo"] = os.environ["PLAID_WELLS_FARGO_ACCESS_TOKEN"]
-if os.environ.get("PLAID_VENMO_ACCESS_TOKEN"):
-    TOKENS["Venmo"] = os.environ["PLAID_VENMO_ACCESS_TOKEN"]
 CARD_DISPLAY    = {"Amex Gold": "Amex Gold", "Chase CSR": "Chase Sapphire Reserve"}
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
@@ -42,7 +38,7 @@ BATCH_SIZE = 500
 def plaid_call(path, payload):
     r = requests.post(PLAID_BASE + path, json={"client_id": PLAID_CLIENT_ID, "secret": PLAID_SECRET, **payload}, timeout=45)
     if r.status_code >= 300:
-        print("Plaid error:", r.status_code, r.text[:600]); sys.exit(1)
+        raise SourceError(f"Plaid error: HTTP {r.status_code} {r.text[:300]}")
     return r.json()
 
 
@@ -52,7 +48,7 @@ def supabase_upsert(table, rows, conflict_col):
         r = requests.post(f"{SUPABASE_URL}/rest/v1/{table}?on_conflict={conflict_col}",
                            headers=SB_HEADERS, json=chunk, timeout=30)
         if r.status_code >= 300:
-            print("Supabase error:", r.status_code, r.text[:600]); sys.exit(1)
+            raise SourceError(f"Supabase error: HTTP {r.status_code} {r.text[:300]}")
 
 
 def backfill_card(label, access_token):
@@ -84,8 +80,20 @@ def backfill_card(label, access_token):
 
 
 def main():
-    for label, token in TOKENS.items():
-        backfill_card(label, token)
+    failed = []
+    for label, token, problem in expected_sources():
+        display = CARD_DISPLAY.get(label, label)
+        try:
+            if problem:
+                raise SourceError(problem)
+            backfill_card(label, token)
+        except Exception as e:
+            failed.append(display)
+            print(f"{display}: FAILED — {e}")
+            annotate("error", f"{display} backfill", str(e))
+    if failed:
+        print("Backfill failed for: " + ", ".join(failed))
+        sys.exit(1)
 
 
 if __name__ == "__main__":
