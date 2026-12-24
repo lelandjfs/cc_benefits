@@ -11,7 +11,8 @@ syncs from there afterward instead of re-pulling everything each week.
 
 Env (from GitHub Secrets):
   PLAID_CLIENT_ID, PLAID_SECRET, PLAID_ENV,
-  PLAID_ACCESS_TOKENS = '{"Amex Gold":"access-...","Chase CSR":"access-..."}'
+  PLAID_ACCESS_TOKENS = '{"Amex Gold":"access-...","Chase CSR":"access-...","Wells Fargo":"access-...","Venmo":"access-..."}'
+  PLAID_WELLS_FARGO_ACCESS_TOKEN, PLAID_VENMO_ACCESS_TOKEN (optional fallbacks if not in the JSON)
   SUPABASE_URL, SUPABASE_SECRET_KEY
 """
 import os, json, sys

@@ -14,9 +14,11 @@ Env (from GitHub Secrets):
   PLAID_ACCESS_TOKENS = '{"Amex Gold":"access-...","Chase CSR":"access-..."}'
   (dict keys are just internal labels for the tokens; CARD_DISPLAY below maps
   them to the card names used in the Sheet/benefits_engine RULES.)
-  PLAID_WELLS_FARGO_ACCESS_TOKEN, PLAID_VENMO_ACCESS_TOKEN
-  (all four sources are expected: a missing Wells Fargo or Venmo secret is reported as a
-  failure instead of silently skipping that source.)
+  PLAID_WELLS_FARGO_ACCESS_TOKEN, PLAID_VENMO_ACCESS_TOKEN (optional fallbacks)
+  Wells Fargo and Venmo are read from PLAID_ACCESS_TOKENS under the keys "Wells Fargo" and
+  "Venmo" when present, otherwise from the separate secrets above. All four sources are
+  expected: a source with no token from either place is reported as a failure instead of
+  being silently skipped.
   SUPABASE_URL, SUPABASE_SECRET_KEY
 """
 import os, json, sys
@@ -142,11 +144,18 @@ def load_all_transactions():
     return supabase_get_all("transactions", {"select": "date,amount,merchant_name,name,category,card"})
 
 
+def _token(value):
+    return value.strip() if isinstance(value, str) else ""
+
+
 def expected_sources(env=None):
     """Return [(label, token or None, problem or None)] for all four sources, in sync order.
 
-    Wells Fargo and Venmo are always listed: if their secret is missing or blank, the entry
-    carries a problem so the run reports it instead of quietly syncing fewer sources.
+    Wells Fargo and Venmo are read from PLAID_ACCESS_TOKENS (keys "Wells Fargo" and "Venmo"),
+    the same way as Amex Gold and Chase CSR. If a label isn't in that JSON, the separate
+    secret (PLAID_WELLS_FARGO_ACCESS_TOKEN / PLAID_VENMO_ACCESS_TOKEN) is used instead.
+    If both exist, the JSON entry wins and the source is synced once. All four are expected:
+    a source with no token from either place carries a problem so the run reports it.
     """
     env = os.environ if env is None else env
     out = []
@@ -156,19 +165,24 @@ def expected_sources(env=None):
             raise ValueError("not an object")
     except ValueError:
         tokens = None
-    if tokens is None:
+    json_ok = tokens is not None
+    tokens = tokens or {}
+    if not json_ok:
         for label in REQUIRED_CARDS:
             out.append((label, None, "PLAID_ACCESS_TOKENS is missing or not valid JSON"))
     else:
         for label in REQUIRED_CARDS:
-            tok = tokens.get(label)
-            out.append((label, tok, None if tok else f"{label} missing from PLAID_ACCESS_TOKENS"))
-        for label, tok in tokens.items():
-            if label not in REQUIRED_CARDS and tok:
-                out.append((label, tok, None))
+            tok = _token(tokens.get(label))
+            out.append((label, tok or None, None if tok else f"{label} missing from PLAID_ACCESS_TOKENS"))
+    bank_labels = {label for label, _ in OPTIONAL_SOURCES}
+    for label, tok in tokens.items():
+        tok = _token(tok)
+        if label not in REQUIRED_CARDS and label not in bank_labels and tok:
+            out.append((label, tok, None))
     for label, var in OPTIONAL_SOURCES:
-        tok = (env.get(var) or "").strip()
-        out.append((label, tok or None, None if tok else f"{var} secret is missing or empty"))
+        tok = _token(tokens.get(label)) or _token(env.get(var))
+        problem = None if tok else f'{label} has no token: add "{label}" to PLAID_ACCESS_TOKENS or set {var}'
+        out.append((label, tok or None, problem))
     return out
 
 

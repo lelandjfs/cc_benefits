@@ -34,11 +34,13 @@ class FakeBackend:
         self.calls = []
         self.txns = {"amex-1": {"plaid_transaction_id": "amex-1", "card": "Amex Gold"}}
         self.cursors = {}
+        self.sync_tokens = []
 
     def post(self, url, json=None, headers=None, timeout=None):
         self.calls.append(("POST", url))
         if url.endswith("/transactions/sync"):
             tok = json["access_token"]
+            self.sync_tokens.append(tok)
             if tok in self.plaid_fail:
                 return Resp(400, self.plaid_fail[tok])
             name = tok.split("-", 1)[1]
@@ -138,7 +140,7 @@ def test_missing_optional_secret_is_a_failure_not_a_silent_skip():
     code, out, files, _ = run_main(plaid_sync, b, {"PLAID_VENMO_ACCESS_TOKEN": ""})
     st = status_of(files)
     assert code == 1
-    assert not st["Venmo"]["ok"] and "missing" in st["Venmo"]["detail"]
+    assert not st["Venmo"]["ok"] and "no token" in st["Venmo"]["detail"]
     assert st["Wells Fargo"]["ok"]
 
 
@@ -215,6 +217,84 @@ def test_benefits_ignore_bank_and_venmo_rows():
     a = {s.key: (s.used, s.detected_spend) for s in apply_transactions(base, date(2026, 12, 20))}
     b = {s.key: (s.used, s.detected_spend) for s in apply_transactions(base + extra, date(2026, 12, 20))}
     assert a == b
+
+CARDS_JSON = {"Amex Gold": "tok-amex", "Chase CSR": "tok-chase"}
+ALL_JSON = {**CARDS_JSON, "Wells Fargo": "json-wf", "Venmo": "json-venmo"}
+NO_SEPARATE = {"PLAID_WELLS_FARGO_ACCESS_TOKEN": None, "PLAID_VENMO_ACCESS_TOKEN": None}
+FOUR = ["Amex Gold", "Chase Sapphire Reserve", "Wells Fargo", "Venmo"]
+
+
+def test_wf_venmo_inside_json_only():
+    for module in (plaid_sync, backfill_supabase):
+        b = FakeBackend()
+        code, out, files, _ = run_main(module, b, {**NO_SEPARATE, "PLAID_ACCESS_TOKENS": json.dumps(ALL_JSON)})
+        assert code == 0, (module.__name__, out)
+        assert sorted(b.sync_tokens) == sorted(ALL_JSON.values()), b.sync_tokens
+        assert set(b.cursors) == set(FOUR), b.cursors
+        if module is plaid_sync:
+            st = status_of(files)
+            assert list(st) == FOUR and all(x["ok"] for x in st.values())
+
+
+def test_wf_venmo_separate_secrets_only():
+    for module in (plaid_sync, backfill_supabase):
+        b = FakeBackend()
+        code, out, files, _ = run_main(module, b, {"PLAID_ACCESS_TOKENS": json.dumps(CARDS_JSON)})
+        assert code == 0, (module.__name__, out)
+        assert sorted(b.sync_tokens) == ["tok-amex", "tok-chase", "tok-venmo", "tok-wf"], b.sync_tokens
+        assert set(b.cursors) == set(FOUR), b.cursors
+
+
+def test_wf_venmo_in_both_places_json_wins_no_duplicate():
+    for module in (plaid_sync, backfill_supabase):
+        b = FakeBackend()
+        code, out, files, _ = run_main(module, b, {"PLAID_ACCESS_TOKENS": json.dumps(ALL_JSON)})
+        assert code == 0, (module.__name__, out)
+        assert len(b.sync_tokens) == 4, b.sync_tokens
+        assert "json-wf" in b.sync_tokens and "json-venmo" in b.sync_tokens
+        assert "tok-wf" not in b.sync_tokens and "tok-venmo" not in b.sync_tokens
+        if module is plaid_sync:
+            assert list(status_of(files)) == FOUR
+
+
+def test_mixed_json_and_separate_secret():
+    b = FakeBackend()
+    mixed = {**CARDS_JSON, "Venmo": "json-venmo"}
+    code, out, files, _ = run_main(plaid_sync, b, {"PLAID_ACCESS_TOKENS": json.dumps(mixed)})
+    assert code == 0, out
+    assert sorted(b.sync_tokens) == ["json-venmo", "tok-amex", "tok-chase", "tok-wf"], b.sync_tokens
+
+
+def test_blank_json_entry_falls_back_to_separate_secret():
+    b = FakeBackend()
+    blank = {**CARDS_JSON, "Wells Fargo": "", "Venmo": "  "}
+    code, out, files, _ = run_main(plaid_sync, b, {"PLAID_ACCESS_TOKENS": json.dumps(blank)})
+    assert code == 0, out
+    assert "tok-wf" in b.sync_tokens and "tok-venmo" in b.sync_tokens
+
+
+def test_wf_venmo_missing_from_both_places_flagged():
+    for module in (plaid_sync, backfill_supabase):
+        b = FakeBackend()
+        code, out, files, _ = run_main(module, b, {**NO_SEPARATE, "PLAID_ACCESS_TOKENS": json.dumps(CARDS_JSON)})
+        assert code == 1, (module.__name__, out)
+        assert sorted(b.sync_tokens) == ["tok-amex", "tok-chase"], b.sync_tokens
+        if module is plaid_sync:
+            st = status_of(files)
+            assert not st["Wells Fargo"]["ok"] and not st["Venmo"]["ok"]
+            assert "no token" in st["Venmo"]["detail"]
+            assert st["Amex Gold"]["ok"] and st["Chase Sapphire Reserve"]["ok"]
+        else:
+            assert "Backfill failed for: Wells Fargo, Venmo" in out, out
+
+
+def test_one_missing_from_both_flags_only_that_source():
+    b = FakeBackend()
+    code, out, files, _ = run_main(plaid_sync, b, {"PLAID_VENMO_ACCESS_TOKEN": "",
+                                                  "PLAID_ACCESS_TOKENS": json.dumps({**CARDS_JSON, "Wells Fargo": "json-wf"})})
+    st = status_of(files)
+    assert code == 1 and not st["Venmo"]["ok"] and st["Wells Fargo"]["ok"]
+    assert "json-wf" in b.sync_tokens
 
 
 if __name__ == "__main__":

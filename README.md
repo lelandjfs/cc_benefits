@@ -46,7 +46,8 @@ pip install -r requirements.txt
 PLAID_CLIENT_ID=... PLAID_SECRET=<production secret> PLAID_ENV=production \
   python3 link_setup.py "Amex Gold"
 # repeat for "Chase CSR", combine both into one JSON:
-# {"Amex Gold": "access-production-xxxx", "Chase CSR": "access-production-yyyy"}
+# {"Amex Gold": "access-production-xxxx", "Chase CSR": "access-production-yyyy",
+#  "Wells Fargo": "access-production-zzzz", "Venmo": "access-production-wwww"}
 ```
 To get more than ~105 days of history (Plaid's default lookback), this needs
 `transactions.days_requested` set in `link_setup.py`'s `/link/token/create` call before
@@ -109,8 +110,11 @@ Then **Actions → Weekly benefits sync → Run workflow** and check the Sheet's
 - Global Entry/TSA PreCheck ($120/4yr) isn't auto-tracked (one-time, irregular period) — check it
   off manually in the Sheet when used.
 - Rotate the Plaid secret anytime in the dashboard; re-run `link_setup.py` to refresh tokens.
-- **Four sources.** Amex Gold and Chase Sapphire Reserve come from `PLAID_ACCESS_TOKENS`; Wells Fargo and
-  Venmo come from `PLAID_WELLS_FARGO_ACCESS_TOKEN` and `PLAID_VENMO_ACCESS_TOKEN`. All four are expected.
+- **Four sources, one secret.** Store all four Plaid access tokens in `PLAID_ACCESS_TOKENS`, a JSON object
+  keyed by label: `{"Amex Gold": "...", "Chase CSR": "...", "Wells Fargo": "...", "Venmo": "..."}`.
+  If `Wells Fargo` or `Venmo` isn't in that JSON, the separate `PLAID_WELLS_FARGO_ACCESS_TOKEN` or
+  `PLAID_VENMO_ACCESS_TOKEN` secret is used instead; if both exist, the JSON entry wins and the source is
+  synced once. All four are expected: a source with no token from either place is flagged and fails the run.
 - **Sync status flag.** Each weekly run syncs every source even if one fails, records each source's result
   in `sync_status.json`, adds a status table to the Actions job summary, and writes the Sheet's
   Usage Tracker `O2` cell (e.g. `Sources: ... OK` or `⚠️ SYNC PROBLEM — Venmo FAILED (...)`). A failed or
